@@ -2867,6 +2867,7 @@ async function handleAdmissionRoutes(request, env, url) {
  * Routes:
  *   GET    /api/staff                    (auth: admin) list all non-pending staff accounts
  *   PATCH  /api/staff/:id                (auth: admin) { role, level } change role/level
+ *   PATCH  /api/staff/:id/name           (auth: general_admin) { name, email? } edit name / login email
  *   PATCH  /api/staff/:id/dob            (auth: admin) { dob: 'YYYY-MM-DD' } staff birthday for the birthday list
  *   PATCH  /api/staff/:id/status         (auth: admin) { status: 'active'|'suspended' }
  *   POST   /api/staff/:id/reset-password (auth: admin) generates + returns a new temporary password
@@ -3131,6 +3132,37 @@ async function handleManageAccountsRoutes(request, env, url) {
     await env.DB.prepare("UPDATE users SET phone = ? WHERE id = ?").bind(phone ? String(phone).trim() : null, staffId).run();
 
     return json({ message: "Phone number saved." });
+  }
+
+  // ---------------- EDIT A STAFF MEMBER'S NAME / LOGIN EMAIL ----------------
+  const staffNameMatch = pathname.match(/^\/api\/staff\/([^/]+)\/name$/);
+  if (staffNameMatch && request.method === "PATCH") {
+    const sessionCtx = await getSession(request, env);
+    if (!isGeneralAdmin(sessionCtx)) return json({ error: "Not authorised. Only the General Admin can manage accounts." }, 403);
+
+    const staffId = staffNameMatch[1];
+    let body;
+    try { body = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400); }
+    const name = String(body.name || "").replace(/\s+/g, " ").trim().slice(0, 100);
+    if (name.length < 2) return json({ error: "Please enter the full name." }, 400);
+
+    const target = await env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(staffId).first();
+    if (!target) return json({ error: "Account not found." }, 404);
+
+    let email = null;
+    if (body.email !== undefined && body.email !== null && String(body.email).trim() !== "") {
+      email = String(body.email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: "That email address is not valid." }, 400);
+      const clash = await env.DB.prepare("SELECT id FROM users WHERE email = ? AND id != ?").bind(email, staffId).first();
+      if (clash) return json({ error: "That email is already used by another account." }, 409);
+    }
+
+    if (email) {
+      await env.DB.prepare("UPDATE users SET name = ?, email = ? WHERE id = ?").bind(name, email, staffId).run();
+    } else {
+      await env.DB.prepare("UPDATE users SET name = ? WHERE id = ?").bind(name, staffId).run();
+    }
+    return json({ message: "Name saved.", name, email });
   }
 
   // ---------------- SET/UPDATE DATE OF BIRTH (drives the staff birthday list) ----------------
