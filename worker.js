@@ -409,6 +409,31 @@ function uuid() {
   return crypto.randomUUID();
 }
 
+// Login brute-force tracking. The table is created automatically the first
+// time it is needed, so no manual D1 migration is required.
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_SECONDS = 15 * 60;
+let loginTableReady = false;
+
+async function ensureLoginAttemptsTable(env) {
+  if (loginTableReady) return;
+  await env.DB
+    .prepare("CREATE TABLE IF NOT EXISTS login_attempts (email TEXT PRIMARY KEY, failed INTEGER NOT NULL DEFAULT 0, locked_until INTEGER)")
+    .run();
+  loginTableReady = true;
+}
+
+async function recordLoginFailure(env, emailKey, att, nowSec) {
+  // An expired lock starts a fresh count
+  const prev = att && !(att.locked_until && att.locked_until <= nowSec) ? (att.failed || 0) : 0;
+  const failed = prev + 1;
+  const lockedUntil = failed >= LOGIN_MAX_FAILS ? nowSec + LOGIN_LOCK_SECONDS : null;
+  await env.DB
+    .prepare("INSERT INTO login_attempts (email, failed, locked_until) VALUES (?, ?, ?) ON CONFLICT(email) DO UPDATE SET failed = excluded.failed, locked_until = excluded.locked_until")
+    .bind(emailKey.slice(0, 200), lockedUntil ? 0 : failed, lockedUntil)
+    .run();
+}
+
 /**
  * Returns a Response if this module handles the request, or null to let
  * the router try the next module.
@@ -454,15 +479,33 @@ async function handleAuthRoutes(request, env, url) {
   // ---------------- LOGIN ----------------
   if (pathname === "/api/login" && request.method === "POST") {
     const { email, password } = await request.json();
+    const emailKey = String(email || "").toLowerCase().trim();
+
+    // Brute-force guard: 5 wrong passwords in a row for an email locks it for 15 minutes.
+    // Tracked by email (whether or not the account exists) so it reveals nothing.
+    await ensureLoginAttemptsTable(env);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const att = await env.DB
+      .prepare("SELECT failed, locked_until FROM login_attempts WHERE email = ?")
+      .bind(emailKey)
+      .first();
+    if (att && att.locked_until && att.locked_until > nowSec) {
+      const mins = Math.ceil((att.locked_until - nowSec) / 60);
+      return json({ error: `Too many failed attempts. Try again in ${mins} minute(s).` }, 429);
+    }
+
     const user = await env.DB
       .prepare("SELECT * FROM users WHERE email = ?")
-      .bind((email || "").toLowerCase())
+      .bind(emailKey)
       .first();
 
-    if (!user) return json({ error: "Invalid email or password." }, 401);
-
-    const valid = await verify(password, user.password_hash);
-    if (!valid) return json({ error: "Invalid email or password." }, 401);
+    const valid = user ? await verify(password, user.password_hash) : false;
+    if (!user || !valid) {
+      await recordLoginFailure(env, emailKey, att, nowSec);
+      return json({ error: "Invalid email or password." }, 401);
+    }
+    // Correct password: clear the failure counter
+    if (att) await env.DB.prepare("DELETE FROM login_attempts WHERE email = ?").bind(emailKey).run();
 
     if (user.status === "pending") {
       return json({ error: "Your account is awaiting administrator approval." }, 403);
@@ -1457,7 +1500,13 @@ async function generateAdmissionNo(env, level, className, sessionJoined) {
  * in handleStudentAuthRoutes makes brute-forcing impractical.)
  */
 function generatePin() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  // Cryptographically secure, unbiased 6-digit PIN (100000-999999)
+  const buf = new Uint32Array(1);
+  const range = 900000;
+  const limit = Math.floor(0x100000000 / range) * range;
+  let x;
+  do { crypto.getRandomValues(buf); x = buf[0]; } while (x >= limit);
+  return String(100000 + (x % range));
 }
 
 /**
@@ -1500,6 +1549,15 @@ function cleanHouse(v) {
  * Migration (run once in the D1 console, before deploying):
  *   ALTER TABLE students ADD COLUMN post TEXT;
  */
+// Date of birth: accepts only a real calendar date written YYYY-MM-DD, otherwise returns null.
+function cleanDob(v) {
+  const t = String(v || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return null;
+  const d = new Date(t + "T00:00:00Z");
+  if (isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== t) return null;
+  return t;
+}
+
 function cleanPost(v) {
   if (v === null || v === undefined) return null;
   const t = String(v).replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim();
@@ -1885,7 +1943,7 @@ async function handleRosterRoutes(request, env, url) {
     const sessionCtx = await getSession(request, env);
     if (!isAdminSession(sessionCtx)) return json({ error: "Not authorised." }, 403);
 
-    const { name, classId, level, sessionJoined, guardianName, guardianPhone, gender, house, post } = await request.json();
+    const { name, classId, level, sessionJoined, guardianName, guardianPhone, gender, house, post, dob } = await request.json();
     if (!name || !classId || !level) {
       return json({ error: "name, classId, and level are required." }, 400);
     }
@@ -1914,10 +1972,10 @@ async function handleRosterRoutes(request, env, url) {
     const id = uuid();
     await env.DB
       .prepare(
-        `INSERT INTO students (id, admission_no, name, class_id, level, session_joined, guardian_name, guardian_phone, gender, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', datetime('now'))`
+        `INSERT INTO students (id, admission_no, name, class_id, level, session_joined, guardian_name, guardian_phone, gender, dob, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', datetime('now'))`
       )
-      .bind(id, admissionNo, name, classId, level, sessionJoinedFinal || null, guardianName || null, guardianPhone || null, (gender === "Male" || gender === "Female") ? gender : null)
+      .bind(id, admissionNo, name, classId, level, sessionJoinedFinal || null, guardianName || null, guardianPhone || null, (gender === "Male" || gender === "Female") ? gender : null, cleanDob(dob))
       .run();
 
     if (houseKey) await env.DB.prepare("UPDATE students SET house = ? WHERE id = ?").bind(houseKey, id).run();
@@ -2837,10 +2895,10 @@ async function handleAdmissionRoutes(request, env, url) {
 
     await env.DB
       .prepare(
-        `INSERT INTO students (id, admission_no, name, class_id, level, guardian_name, guardian_phone, photo_key, gender, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', datetime('now'))`
+        `INSERT INTO students (id, admission_no, name, class_id, level, guardian_name, guardian_phone, photo_key, gender, dob, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', datetime('now'))`
       )
-      .bind(studentId, admissionNo, application.student_name, classId, targetClass.level, application.guardian_name, application.guardian_phone, application.photo_url || null, application.gender || null)
+      .bind(studentId, admissionNo, application.student_name, classId, targetClass.level, application.guardian_name, application.guardian_phone, application.photo_url || null, application.gender || null, cleanDob(application.dob))
       .run();
 
     await env.DB
@@ -6999,11 +7057,36 @@ const modules = [
   handleSmsRoutes
 ];
 
-function corsHeaders() {
+// Origins allowed to call the private API from a browser. Same-origin requests
+// (the portal served from this Worker) never need CORS, so this only matters
+// for the GitHub Pages copy and the workers.dev address.
+const ALLOWED_ORIGINS = [
+  "https://fissitobe.com.ng",
+  "https://www.fissitobe.com.ng",
+  "https://humoru29-netizen.github.io",
+  "https://fis-portal-d1-worker.itobe.workers.dev"
+];
+
+function corsHeaders(request) {
+  const origin = request ? (request.headers.get("Origin") || "") : "";
+  let path = "";
+  try { path = request ? new URL(request.url).pathname : ""; } catch {}
+  // Read-only public endpoints (landing-page content) stay open to any site.
+  const isPublicRead = path.startsWith("/api/public/") && request && request.method === "GET";
+  const allow = isPublicRead ? "*" : (ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[1]);
   return {
-    "Access-Control-Allow-Origin": "*", // tighten to your portal's domain before production
+    "Access-Control-Allow-Origin": allow,
     "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type,Authorization"
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Vary": "Origin"
+  };
+}
+
+function securityHeaders() {
+  return {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "strict-origin-when-cross-origin"
   };
 }
 
@@ -7103,7 +7186,7 @@ async function backupDatabaseToTelegram(env) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return new Response(null, { headers: corsHeaders() });
+      return new Response(null, { headers: { ...corsHeaders(request), ...securityHeaders() } });
     }
 
     const url = new URL(request.url);
@@ -7116,7 +7199,7 @@ export default {
         if (response) {
           await recordAudit(request, env, url, response, auditCtx);
           const merged = new Headers(response.headers);
-          for (const [k, v] of Object.entries(corsHeaders())) merged.set(k, v);
+          for (const [k, v] of Object.entries({ ...corsHeaders(request), ...securityHeaders() })) merged.set(k, v);
           return new Response(response.body, { status: response.status, headers: merged });
         }
       }
@@ -7130,21 +7213,28 @@ export default {
         friendly = "That already exists — please check for a duplicate entry.";
       }
 
-      return new Response(JSON.stringify({ error: friendly, detail: message }), {
+      // Internal error text is logged, and only sent to the browser when the
+      // Worker variable DEBUG is set to "1" (handy while debugging, off normally).
+      console.error("Request failed:", request.method, url.pathname, message);
+      const body = env.DEBUG === "1" ? { error: friendly, detail: message } : { error: friendly };
+      return new Response(JSON.stringify(body), {
         status: message.includes("FOREIGN KEY") ? 409 : 500,
-        headers: { "Content-Type": "application/json", ...corsHeaders() }
+        headers: { "Content-Type": "application/json", ...corsHeaders(request), ...securityHeaders() }
       });
     }
 
     // No API module matched — serve the frontend (portal.html, via the
     // Worker's static assets binding) for anything that isn't an /api/ call.
     if (!url.pathname.startsWith("/api/") && env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const h = new Headers(assetRes.headers);
+      for (const [k, v] of Object.entries(securityHeaders())) h.set(k, v);
+      return new Response(assetRes.body, { status: assetRes.status, statusText: assetRes.statusText, headers: h });
     }
 
     return new Response(JSON.stringify({ error: "Not found." }), {
       status: 404,
-      headers: { "Content-Type": "application/json", ...corsHeaders() }
+      headers: { "Content-Type": "application/json", ...corsHeaders(request), ...securityHeaders() }
     });
   },
 
