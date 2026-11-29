@@ -3809,17 +3809,22 @@ async function handleReportCardRoutes(request, env, url) {
     // ---- Class rank (among students with at least one approved result) ----
     const { results: classAverages } = await env.DB
       .prepare(
-        `SELECT student_id, AVG(ca1 + ca2 + exam) AS avg_score
+        `SELECT student_id, AVG(ca1 + ca2 + exam) AS avg_score, SUM(ca1 + ca2 + exam) AS total_score
          FROM results
          WHERE class_id = ? AND term = ? AND session = ? AND status = 'approved'
          GROUP BY student_id
-         ORDER BY avg_score DESC`
+         ORDER BY total_score DESC, avg_score DESC`
       )
       .bind(student.class_id, term, session)
       .all();
 
+    // Position is by grand total; equal totals share the same position (1, 2, 2, 4).
     const rankIndex = classAverages.findIndex(r => r.student_id === studentId);
-    const position = rankIndex === -1 ? null : rankIndex + 1;
+    let position = null;
+    if (rankIndex !== -1) {
+      const myTotal = classAverages[rankIndex].total_score;
+      position = classAverages.findIndex(r => r.total_score === myTotal) + 1;
+    }
     // "Out of" = number of students in the class (not just those with released results)
     const classSizeRow = await env.DB
       .prepare("SELECT COUNT(*) AS count FROM students WHERE class_id = ? AND status = 'active'")
@@ -6371,11 +6376,11 @@ async function handleSmsRoutes(request, env, url) {
     // student's average score and rank/position, same logic as the report card.
     const { results: classAverages } = await env.DB
       .prepare(
-        `SELECT student_id, AVG(ca1 + ca2 + exam) AS avg_score
+        `SELECT student_id, AVG(ca1 + ca2 + exam) AS avg_score, SUM(ca1 + ca2 + exam) AS total_score
          FROM results
          WHERE class_id = ? AND term = ? AND session = ? AND status = 'approved'
          GROUP BY student_id
-         ORDER BY avg_score DESC`
+         ORDER BY total_score DESC, avg_score DESC`
       )
       .bind(classId, term, session)
       .all();
@@ -6386,7 +6391,12 @@ async function handleSmsRoutes(request, env, url) {
       .first();
     const outOf = Math.max(classAverages.length, (classSizeRow && classSizeRow.count) || 0);
     const rankById = {};
-    classAverages.forEach((row, idx) => { rankById[row.student_id] = idx + 1; });
+    classAverages.forEach((row, idx) => {
+      // Ranked by grand total; equal totals share the same position (1, 2, 2, 4).
+      rankById[row.student_id] = (idx > 0 && row.total_score === classAverages[idx - 1].total_score)
+        ? rankById[classAverages[idx - 1].student_id]
+        : idx + 1;
+    });
     const avgById = {};
     classAverages.forEach(row => { avgById[row.student_id] = row.avg_score; });
 
