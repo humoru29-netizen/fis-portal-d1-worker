@@ -5703,6 +5703,14 @@ async function describeAudit(env, method, path, body) {
   }
   if (path === "/api/sms/broadcast" && method === "POST") return R("Messaging", "Sent a broadcast SMS", "sms", null, null);
 
+  // ---------------- Staff salary vouchers (amounts are deliberately not written to the log) ----------------
+  if (path === "/api/salary/vouchers" && method === "POST") {
+    const n = Array.isArray(b.items) ? b.items.length : 0;
+    const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const label = (monthNames[parseInt(b.month, 10) - 1] || "") + " " + (b.year || "");
+    return R("Staff Salary", `Saved ${n} staff salary voucher(s) for ${label.trim()}`, "salary voucher", null, null);
+  }
+
   // ---------------- Fallback ----------------
   const verbs = { POST: "Added or ran", PATCH: "Changed", PUT: "Saved", DELETE: "Deleted" };
   const resource = path.replace(/^\/api\//, "").split("/")[0] || "item";
@@ -7044,6 +7052,161 @@ async function pkRemove(request, env) {
 // =====================================================================
 // SECTION 8: Entry point — routes across all sections above
 // =====================================================================
+// =====================================================================
+// STAFF SALARY VOUCHERS — General Admin only
+//   GET  /api/salary/sheet?month=&year=   every active staff member with their salary and any saved voucher
+//   POST /api/salary/vouchers             { month, year, paymentDate, items: [{ staffId, monthlySalary, advance }] }
+// Net pay = monthly salary - advance collected. Needs migration-salary.sql.
+// Each voucher keeps its own copy of the salary, so changing a salary later never alters an old voucher.
+// =====================================================================
+function formatSalaryVoucherNo(seq) {
+  return seq ? "FIS-SPV-" + String(seq).padStart(6, "0") : null;
+}
+
+function salaryMoney(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+}
+
+async function handleSalaryRoutes(request, env, url) {
+  const { pathname } = url;
+  if (pathname !== "/api/salary/sheet" && pathname !== "/api/salary/vouchers") return null;
+
+  const sessionCtx = await getSession(request, env);
+  if (!isGeneralAdmin(sessionCtx)) {
+    return json({ error: "Not authorised. Only the General Admin can manage staff salary vouchers." }, 403);
+  }
+
+  const setupError = (err) => {
+    const m = String((err && err.message) || err);
+    if (m.includes("monthly_salary") || m.includes("salary_vouchers")) {
+      return json({ error: "Salary vouchers are not set up yet — run migration-salary.sql in the D1 console first." }, 500);
+    }
+    throw err;
+  };
+
+  // ---------------- SHEET: all active staff + saved vouchers for the month ----------------
+  if (pathname === "/api/salary/sheet" && request.method === "GET") {
+    const month = parseInt(url.searchParams.get("month"), 10);
+    const year = parseInt(url.searchParams.get("year"), 10);
+    if (!(month >= 1 && month <= 12) || !(year >= 2000 && year <= 2100)) {
+      return json({ error: "A valid month and year are required." }, 400);
+    }
+    try {
+      const { results } = await env.DB
+        .prepare(
+          `SELECT u.id, u.name, u.monthly_salary,
+                  v.id AS voucher_id, v.voucher_seq, v.monthly_salary AS v_salary,
+                  v.advance, v.net_pay, v.payment_date
+             FROM users u
+             LEFT JOIN salary_vouchers v ON v.staff_id = u.id AND v.month = ? AND v.year = ?
+            WHERE u.status = 'active'
+            ORDER BY u.name`
+        )
+        .bind(month, year)
+        .all();
+      return json({
+        month,
+        year,
+        staff: results.map((r) => ({
+          id: r.id,
+          name: r.name,
+          saved: !!r.voucher_id,
+          voucherNo: formatSalaryVoucherNo(r.voucher_seq),
+          monthlySalary: r.voucher_id ? r.v_salary : (r.monthly_salary || 0),
+          advance: r.voucher_id ? r.advance : 0,
+          netPay: r.voucher_id ? r.net_pay : null,
+          paymentDate: r.payment_date || null
+        }))
+      });
+    } catch (err) {
+      return setupError(err);
+    }
+  }
+
+  // ---------------- SAVE: create or update the month's vouchers ----------------
+  if (pathname === "/api/salary/vouchers" && request.method === "POST") {
+    const body = await request.json();
+    const month = parseInt(body.month, 10);
+    const year = parseInt(body.year, 10);
+    if (!(month >= 1 && month <= 12) || !(year >= 2000 && year <= 2100)) {
+      return json({ error: "A valid month and year are required." }, 400);
+    }
+    const paymentDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.paymentDate || "")) ? body.paymentDate : null;
+    const items = Array.isArray(body.items) ? body.items.slice(0, 300) : [];
+    if (!items.length) return json({ error: "Select at least one staff member." }, 400);
+
+    const ids = [...new Set(items.map((i) => String((i && i.staffId) || "")).filter(Boolean))];
+    const names = new Map();
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      const marks = chunk.map(() => "?").join(",");
+      const { results } = await env.DB
+        .prepare(`SELECT id, name FROM users WHERE status = 'active' AND id IN (${marks})`)
+        .bind(...chunk)
+        .all();
+      for (const r of results) names.set(r.id, r.name);
+    }
+
+    const clean = new Map();
+    for (const it of items) {
+      const staffId = String((it && it.staffId) || "");
+      const name = names.get(staffId);
+      if (!name) return json({ error: "One of the selected staff accounts was not found or is not active." }, 400);
+      const salary = salaryMoney(it.monthlySalary);
+      const advance = salaryMoney(it.advance || 0);
+      if (!(salary > 0)) return json({ error: "Monthly salary must be more than zero for " + name + "." }, 400);
+      if (!(advance >= 0)) return json({ error: "The advance for " + name + " cannot be negative." }, 400);
+      if (advance > salary) return json({ error: "The advance for " + name + " is more than their monthly salary." }, 400);
+      clean.set(staffId, { staffId, salary, advance });
+    }
+
+    const nowIso = new Date().toISOString();
+    const period = year * 100 + month;
+    const stmts = [];
+    for (const c of clean.values()) {
+      const net = Math.round((c.salary - c.advance) * 100) / 100;
+      // The voucher number is worked out inside the statement, so it can never be repeated.
+      // Saving the same staff/month again updates that voucher and keeps its number.
+      stmts.push(
+        env.DB
+          .prepare(
+            `INSERT INTO salary_vouchers
+               (id, voucher_seq, staff_id, month, year, monthly_salary, advance, net_pay, payment_date, created_by, created_at, updated_at)
+             VALUES (?, (SELECT COALESCE(MAX(voucher_seq), 0) + 1 FROM salary_vouchers), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(staff_id, month, year) DO UPDATE SET
+               monthly_salary = excluded.monthly_salary,
+               advance = excluded.advance,
+               net_pay = excluded.net_pay,
+               payment_date = excluded.payment_date,
+               updated_at = excluded.updated_at`
+          )
+          .bind(uuid(), c.staffId, month, year, c.salary, c.advance, net, paymentDate, sessionCtx.id, nowIso, nowIso)
+      );
+      // Remember the salary on the staff account for next month, unless a later month already has a voucher
+      // (so correcting an old month never overwrites the current salary).
+      stmts.push(
+        env.DB
+          .prepare(
+            `UPDATE users SET monthly_salary = ?
+              WHERE id = ?
+                AND NOT EXISTS (SELECT 1 FROM salary_vouchers v WHERE v.staff_id = users.id AND (v.year * 100 + v.month) > ?)`
+          )
+          .bind(c.salary, c.staffId, period)
+      );
+    }
+
+    try {
+      await env.DB.batch(stmts);
+    } catch (err) {
+      return setupError(err);
+    }
+    return json({ message: "Salary vouchers saved.", saved: clean.size });
+  }
+
+  return null;
+}
+
 const modules = [
   handlePasskeyRoute,
   handleAuthRoutes,
@@ -7064,7 +7227,8 @@ const modules = [
   handleGalleryRoutes,
   handleBirthdayRoutes,
   handleAuditRoutes,
-  handleSmsRoutes
+  handleSmsRoutes,
+  handleSalaryRoutes
 ];
 
 // Origins allowed to call the private API from a browser. Same-origin requests
