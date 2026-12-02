@@ -7259,6 +7259,69 @@ async function handleSalaryRoutes(request, env, url) {
   return null;
 }
 
+// =====================================================================
+// SECTION 7H: Scores report (class + subject averages, grade spread)
+// =====================================================================
+/**
+ * GET /api/score-report?term=&session=   (auth: admin; primary/secondary admins see their own level only)
+ * Returns every recorded score for that term/session in compact form so the
+ * Scores Report page can work out averages, pass rates and grade spread.
+ * With no term/session it uses the term of the most recently entered score.
+ * Total = CA1 + CA2 + Exam (same sum as the report card).
+ */
+async function handleScoreReportRoutes(request, env, url) {
+  if (url.pathname !== "/api/score-report" || request.method !== "GET") return null;
+
+  const sessionCtx = await getSession(request, env);
+  if (!isAdminSession(sessionCtx)) return json({ error: "Not authorised." }, 403);
+  const restriction = adminLevelRestriction(sessionCtx);
+
+  let term = url.searchParams.get("term");
+  let session = url.searchParams.get("session");
+
+  const { results: combos } = await env.DB
+    .prepare("SELECT DISTINCT term, session FROM results")
+    .all();
+  const terms = [...new Set(combos.map(c => c.term))];
+  const sessions = [...new Set(combos.map(c => c.session))].sort();
+
+  if (!term || !session) {
+    const latest = await env.DB
+      .prepare("SELECT term, session FROM results ORDER BY updated_at DESC LIMIT 1")
+      .first();
+    if (latest) { term = term || latest.term; session = session || latest.session; }
+  }
+
+  let classSql = "SELECT id, name, level FROM classes";
+  const classBind = [];
+  if (restriction) { classSql += " WHERE level = ?"; classBind.push(restriction); }
+  classSql += " ORDER BY sort_order, name";
+  const { results: classes } = await env.DB.prepare(classSql).bind(...classBind).all();
+  const { results: subjects } = await env.DB.prepare("SELECT id, name FROM subjects ORDER BY name").all();
+
+  let rows = [];
+  if (term && session) {
+    let sql = `SELECT r.student_id, r.class_id, r.subject_id, r.ca1, r.ca2, r.exam
+               FROM results r
+               JOIN classes c ON c.id = r.class_id
+               WHERE r.term = ? AND r.session = ?
+                 AND (r.ca1 IS NOT NULL OR r.ca2 IS NOT NULL OR r.exam IS NOT NULL)`;
+    const bind = [term, session];
+    if (restriction) { sql += " AND c.level = ?"; bind.push(restriction); }
+    ({ results: rows } = await env.DB.prepare(sql).bind(...bind).all());
+  }
+
+  return json({
+    term, session, terms, sessions, classes, subjects,
+    results: rows.map(r => ({
+      studentId: r.student_id,
+      classId: r.class_id,
+      subjectId: r.subject_id,
+      total: (r.ca1 || 0) + (r.ca2 || 0) + (r.exam || 0)
+    }))
+  });
+}
+
 const modules = [
   handlePasskeyRoute,
   handleAuthRoutes,
@@ -7275,6 +7338,7 @@ const modules = [
   handleCbtRoutes,
   handleAnnouncementRoutes,
   handleResultsRoutes,
+  handleScoreReportRoutes,
   handleSiteContentRoutes,
   handleGalleryRoutes,
   handleBirthdayRoutes,
