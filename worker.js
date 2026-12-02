@@ -5704,6 +5704,11 @@ async function describeAudit(env, method, path, body) {
   if (path === "/api/sms/broadcast" && method === "POST") return R("Messaging", "Sent a broadcast SMS", "sms", null, null);
 
   // ---------------- Staff salary vouchers (amounts are deliberately not written to the log) ----------------
+  if (path === "/api/salary/vouchers" && method === "DELETE") {
+    const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const label = (monthNames[parseInt(b.month, 10) - 1] || "") + " " + (b.year || "");
+    return R("Staff Salary", b.staffId ? `Deleted one staff salary voucher for ${label.trim()}` : `Deleted all staff salary vouchers for ${label.trim()}`, "salary voucher", null, null);
+  }
   if (path === "/api/salary/vouchers" && method === "POST") {
     const n = Array.isArray(b.items) ? b.items.length : 0;
     const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -7056,6 +7061,7 @@ async function pkRemove(request, env) {
 // STAFF SALARY VOUCHERS — General Admin only
 //   GET  /api/salary/sheet?month=&year=   every active staff member with their salary and any saved voucher
 //   POST /api/salary/vouchers             { month, year, paymentDate, items: [{ staffId, monthlySalary, advance }] }
+//   DELETE /api/salary/vouchers           { month, year, staffId? }  one staff member's voucher, or the whole month if staffId is left out
 // Net pay = monthly salary - advance collected. Needs migration-salary.sql.
 // Each voucher keeps its own copy of the salary, so changing a salary later never alters an old voucher.
 // =====================================================================
@@ -7202,6 +7208,52 @@ async function handleSalaryRoutes(request, env, url) {
       return setupError(err);
     }
     return json({ message: "Salary vouchers saved.", saved: clean.size });
+  }
+
+  // ---------------- DELETE: remove one voucher, or every voucher for a month ----------------
+  if (pathname === "/api/salary/vouchers" && request.method === "DELETE") {
+    let body = {};
+    try { body = await request.json(); } catch (_) { body = {}; }
+    const month = parseInt(body.month, 10);
+    const year = parseInt(body.year, 10);
+    if (!(month >= 1 && month <= 12) || !(year >= 2000 && year <= 2100)) {
+      return json({ error: "A valid month and year are required." }, 400);
+    }
+    const staffId = body.staffId ? String(body.staffId) : null;
+    try {
+      const found = staffId
+        ? await env.DB.prepare("SELECT staff_id FROM salary_vouchers WHERE month = ? AND year = ? AND staff_id = ?").bind(month, year, staffId).all()
+        : await env.DB.prepare("SELECT staff_id FROM salary_vouchers WHERE month = ? AND year = ?").bind(month, year).all();
+      const staffIds = found.results.map((r) => r.staff_id);
+      if (!staffIds.length) return json({ error: "No saved voucher was found to delete." }, 404);
+
+      const stmts = [];
+      if (staffId) {
+        stmts.push(env.DB.prepare("DELETE FROM salary_vouchers WHERE month = ? AND year = ? AND staff_id = ?").bind(month, year, staffId));
+      } else {
+        stmts.push(env.DB.prepare("DELETE FROM salary_vouchers WHERE month = ? AND year = ?").bind(month, year));
+      }
+      // Put each affected staff member's remembered salary back to their latest remaining voucher
+      // (if they have none left, the remembered salary is left as it was).
+      for (let i = 0; i < staffIds.length; i += 50) {
+        const chunk = staffIds.slice(i, i + 50);
+        const marks = chunk.map(() => "?").join(",");
+        stmts.push(
+          env.DB
+            .prepare(
+              `UPDATE users SET monthly_salary = COALESCE(
+                 (SELECT v.monthly_salary FROM salary_vouchers v WHERE v.staff_id = users.id ORDER BY v.year DESC, v.month DESC LIMIT 1),
+                 monthly_salary)
+               WHERE id IN (${marks})`
+            )
+            .bind(...chunk)
+        );
+      }
+      await env.DB.batch(stmts);
+      return json({ message: "Deleted.", deleted: staffIds.length });
+    } catch (err) {
+      return setupError(err);
+    }
   }
 
   return null;
