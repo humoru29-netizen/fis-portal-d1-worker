@@ -959,6 +959,8 @@ async function handleAttendanceRoutes(request, env, url) {
  *   POST   /api/timetable                          (auth: admin, or teacher for their own slot) create/update a slot
  *          body: { classId, subjectId, teacherId, dayOfWeek, startTime, endTime }
  *   DELETE /api/timetable/:id                      (auth: admin, or teacher who owns the slot)
+ *   GET    /api/timetable/generate-data            (auth: general_admin) classes, subjects, teachers, existing slots for the auto-fill
+ *   POST   /api/timetable/bulk-save                (auth: general_admin) replace the timetable of the listed classes
  *
  * Permission rule: admins (general/primary/secondary, subject to level
  * restriction) can create/edit/delete any slot. A teacher may only
@@ -970,6 +972,110 @@ const VALID_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 
 async function handleTimetableRoutes(request, env, url) {
   const { pathname } = url;
+
+  // ---------------- AUTO-FILL: DATA FOR THE GENERATOR (general_admin) ----------------
+  if (pathname === "/api/timetable/generate-data" && request.method === "GET") {
+    const sessionCtx = await getSession(request, env);
+    if (!isGeneralAdmin(sessionCtx)) return json({ error: "Only the General Admin can auto-fill timetables." }, 403);
+
+    const { results: classes } = await env.DB
+      .prepare("SELECT id, name, level, sort_order FROM classes ORDER BY sort_order, name").all();
+    const { results: classSubjects } = await env.DB
+      .prepare(`SELECT cs.class_id, s.id AS subject_id, s.name AS subject_name
+                FROM class_subjects cs JOIN subjects s ON s.id = cs.subject_id
+                ORDER BY s.name`).all();
+    const { results: assignments } = await env.DB
+      .prepare(`SELECT ta.class_id, ta.subject_id, ta.teacher_id, u.name AS teacher_name
+                FROM teacher_assignments ta JOIN users u ON u.id = ta.teacher_id
+                WHERE (u.status IS NULL OR u.status = 'active')`).all();
+    const { results: slots } = await env.DB
+      .prepare("SELECT class_id, subject_id, teacher_id, day_of_week, start_time, end_time FROM timetable_slots").all();
+
+    return json({ classes, classSubjects, assignments, slots });
+  }
+
+  // ---------------- AUTO-FILL: SAVE A GENERATED TIMETABLE (general_admin) ----------------
+  // Replaces every slot of the listed classes with the supplied slots, after re-checking
+  // on the server that no teacher is in two places at once.
+  if (pathname === "/api/timetable/bulk-save" && request.method === "POST") {
+    const sessionCtx = await getSession(request, env);
+    if (!isGeneralAdmin(sessionCtx)) return json({ error: "Only the General Admin can auto-fill timetables." }, 403);
+
+    let body;
+    try { body = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400); }
+    const classIds = Array.isArray(body.classIds) ? [...new Set(body.classIds.map(String))] : [];
+    const slots = Array.isArray(body.slots) ? body.slots : [];
+    if (!classIds.length || classIds.length > 80) return json({ error: "Choose between 1 and 80 classes." }, 400);
+    if (slots.length > 2500) return json({ error: "Too many periods in one save." }, 400);
+
+    const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const toMin = (t) => parseInt(t.slice(0, 2), 10) * 60 + parseInt(t.slice(3), 10);
+    const classSet = new Set(classIds);
+    const classKeys = new Set();
+    const teacherRanges = {}; // teacherId|day -> [[start, end], ...]
+
+    for (const s of slots) {
+      if (!s || !classSet.has(s.classId) || !s.subjectId || !VALID_DAYS.includes(s.dayOfWeek) ||
+          !timeRe.test(String(s.startTime || "")) || !timeRe.test(String(s.endTime || "")) ||
+          toMin(s.endTime) <= toMin(s.startTime)) {
+        return json({ error: "One of the timetable periods is not valid." }, 400);
+      }
+      const ck = s.classId + "|" + s.dayOfWeek + "|" + s.startTime;
+      if (classKeys.has(ck)) return json({ error: "Two subjects were placed in the same class period." }, 400);
+      classKeys.add(ck);
+      if (s.teacherId) {
+        const tk = s.teacherId + "|" + s.dayOfWeek;
+        const a = toMin(s.startTime), b = toMin(s.endTime);
+        const list = teacherRanges[tk] || (teacherRanges[tk] = []);
+        if (list.some(([x, y]) => a < y && x < b)) {
+          return json({ error: `A teacher is placed in two classes at the same time (${s.dayOfWeek} ${s.startTime}). Generate again.` }, 409);
+        }
+        list.push([a, b]);
+      }
+    }
+
+    const marks = classIds.map(() => "?").join(",");
+    const { results: found } = await env.DB.prepare(`SELECT id FROM classes WHERE id IN (${marks})`).bind(...classIds).all();
+    if (found.length !== classIds.length) return json({ error: "One of the classes no longer exists. Reload and try again." }, 400);
+
+    // Every subject must really belong to its class.
+    const { results: allowed } = await env.DB
+      .prepare(`SELECT class_id, subject_id FROM class_subjects WHERE class_id IN (${marks})`).bind(...classIds).all();
+    const allowedSet = new Set(allowed.map((r) => r.class_id + "|" + r.subject_id));
+    if (slots.some((s) => !allowedSet.has(s.classId + "|" + s.subjectId))) {
+      return json({ error: "A subject in the timetable is not set up for its class. Reload and try again." }, 400);
+    }
+
+    // Teachers already booked by classes that are NOT being replaced.
+    const { results: others } = await env.DB
+      .prepare("SELECT class_id, teacher_id, day_of_week, start_time, end_time FROM timetable_slots WHERE teacher_id IS NOT NULL").all();
+    for (const o of others) {
+      if (classSet.has(o.class_id) || !timeRe.test(String(o.start_time || ""))) continue;
+      const list = teacherRanges[o.teacher_id + "|" + o.day_of_week];
+      if (!list) continue;
+      const a = toMin(o.start_time), b = timeRe.test(String(o.end_time || "")) ? toMin(o.end_time) : a + 40;
+      if (list.some(([x, y]) => a < y && x < b)) {
+        return json({ error: "A teacher in this timetable is already booked in another class's existing timetable at the same time. Fill all classes together, or fix that class first." }, 409);
+      }
+    }
+
+    try {
+      const stmts = [env.DB.prepare(`DELETE FROM timetable_slots WHERE class_id IN (${marks})`).bind(...classIds)];
+      const CHUNK = 16; // 6 bound values per row keeps each statement under D1's 100-parameter limit
+      for (let i = 0; i < slots.length; i += CHUNK) {
+        const part = slots.slice(i, i + CHUNK);
+        const sql = "INSERT INTO timetable_slots (id, class_id, subject_id, teacher_id, day_of_week, start_time, end_time) VALUES " +
+          part.map(() => "(lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?)").join(",");
+        const binds = [];
+        part.forEach((s) => binds.push(s.classId, s.subjectId, s.teacherId || null, s.dayOfWeek, s.startTime, s.endTime));
+        stmts.push(env.DB.prepare(sql).bind(...binds));
+      }
+      await env.DB.batch(stmts);
+    } catch (err) {
+      return json({ error: "Could not save the timetable. Please try again." }, 500);
+    }
+    return json({ message: `Timetable saved for ${classIds.length} class(es) (${slots.length} periods).`, saved: slots.length });
+  }
 
   // ---------------- VIEW FULL WEEK FOR A CLASS ----------------
   if (pathname === "/api/timetable" && request.method === "GET") {
@@ -5517,6 +5623,11 @@ async function describeAudit(env, method, path, body) {
     const a = await auditRow(env, "teacher_assignments", m[1], "teacher_id, class_id, subject_id");
     const [t, c, s] = a ? await Promise.all([auditStaff(env, a.teacher_id), auditClass(env, a.class_id), auditSubject(env, a.subject_id)]) : [null, null, null];
     return R("Teachers", `Removed ${t || "a teacher"} from ${s || "?"} in ${c || "?"}`, "teacher assignment", t, `Class: ${c || "?"} · Subject: ${s || "?"}`);
+  }
+  if (path === "/api/timetable/bulk-save" && method === "POST") {
+    const n = Array.isArray(b.classIds) ? b.classIds.length : 0;
+    const k = Array.isArray(b.slots) ? b.slots.length : 0;
+    return R("Timetable", `Auto-filled the timetable for ${n} class(es) (${k} periods)`, "timetable", `${n} class(es)`, null);
   }
   if (path === "/api/timetable" && method === "POST") {
     const [t, c, s] = await Promise.all([auditStaff(env, b.teacherId), auditClass(env, b.classId), auditSubject(env, b.subjectId)]);
