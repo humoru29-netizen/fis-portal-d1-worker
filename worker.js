@@ -1012,7 +1012,17 @@ async function handleTimetableRoutes(request, env, url) {
     const toMin = (t) => parseInt(t.slice(0, 2), 10) * 60 + parseInt(t.slice(3), 10);
     const classSet = new Set(classIds);
     const classKeys = new Set();
-    const teacherRanges = {}; // teacherId|day -> [[start, end], ...]
+    const teacherRanges = {}; // teacherId|day -> [[start, end, group], ...]
+    // Arms A and B of one class may share a timetable, so their teachers may legitimately
+    // coincide. Everything else is still a clash.
+    const groupOf = {};
+    if (Array.isArray(body.twins)) {
+      body.twins.forEach((g) => {
+        if (Array.isArray(g) && g.length === 2 && g.every((id) => classSet.has(String(id)))) {
+          g.forEach((id) => { groupOf[String(id)] = "twin:" + g.map(String).join("+"); });
+        }
+      });
+    }
 
     for (const s of slots) {
       if (!s || !classSet.has(s.classId) || !s.subjectId || !VALID_DAYS.includes(s.dayOfWeek) ||
@@ -1026,11 +1036,12 @@ async function handleTimetableRoutes(request, env, url) {
       if (s.teacherId) {
         const tk = s.teacherId + "|" + s.dayOfWeek;
         const a = toMin(s.startTime), b = toMin(s.endTime);
+        const group = groupOf[s.classId] || s.classId;
         const list = teacherRanges[tk] || (teacherRanges[tk] = []);
-        if (list.some(([x, y]) => a < y && x < b)) {
+        if (list.some(([x, y, g]) => a < y && x < b && g !== group)) {
           return json({ error: `A teacher is placed in two classes at the same time (${s.dayOfWeek} ${s.startTime}). Generate again.` }, 409);
         }
-        list.push([a, b]);
+        list.push([a, b, group]);
       }
     }
 
