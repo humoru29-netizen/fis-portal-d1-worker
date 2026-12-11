@@ -3899,6 +3899,21 @@ async function handleReportCardRoutes(request, env, url) {
       .bind(studentId, term, session)
       .all();
 
+    // Highest / lowest total in the class for each subject (approved results only)
+    const { results: hiLoRows } = await env.DB
+      .prepare(
+        `SELECT subject_id,
+                MAX(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS highest,
+                MIN(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS lowest
+         FROM results
+         WHERE class_id = ? AND term = ? AND session = ? AND status = 'approved'
+         GROUP BY subject_id`
+      )
+      .bind(student.class_id, term, session)
+      .all();
+    const hiLoBySubject = {};
+    for (const h of hiLoRows) hiLoBySubject[h.subject_id] = h;
+
     const subjects = subjectRows.map(r => ({
       subjectId: r.subject_id,
       subjectName: r.subject_name,
@@ -3906,6 +3921,8 @@ async function handleReportCardRoutes(request, env, url) {
       ca2: r.ca2,
       exam: r.exam,
       total: (r.ca1 || 0) + (r.ca2 || 0) + (r.exam || 0),
+      highest: hiLoBySubject[r.subject_id] ? hiLoBySubject[r.subject_id].highest : null,
+      lowest: hiLoBySubject[r.subject_id] ? hiLoBySubject[r.subject_id].lowest : null,
       grade: r.grade
     }));
 
