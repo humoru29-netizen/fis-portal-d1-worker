@@ -6038,6 +6038,31 @@ async function handleResultsRoutes(request, env, url) {
     return json({ message: "Score saved.", total, grade });
   }
 
+  // ---------------- CLEAR (DELETE) ONE STUDENT'S SCORE ROW ----------------
+  // Lets teachers/admins remove a wrongly entered result so it can be re-entered.
+  if (pathname === "/api/results/clear" && request.method === "POST") {
+    const sessionCtx = await getSession(request, env);
+    if (!isTeachingStaff(sessionCtx)) return json({ error: "Not authorised." }, 403);
+
+    const { studentId, classId, subjectId, term, session } = await request.json();
+    if (!studentId || !classId || !subjectId || !term || !session) {
+      return json({ error: "studentId, classId, subjectId, term, and session are required." }, 400);
+    }
+
+    const restriction = adminLevelRestriction(sessionCtx);
+    if (restriction) {
+      const cls = await env.DB.prepare("SELECT level FROM classes WHERE id = ?").bind(classId).first();
+      if (!cls || cls.level !== restriction) return json({ error: "Not authorised for this class." }, 403);
+    }
+
+    await env.DB
+      .prepare("DELETE FROM results WHERE student_id = ? AND subject_id = ? AND term = ? AND session = ?")
+      .bind(studentId, subjectId, term, session)
+      .run();
+
+    return json({ message: "Score cleared." });
+  }
+
   // ---------------- LIST SCORES FOR A CLASS/SUBJECT ----------------
   if (pathname === "/api/results" && request.method === "GET") {
     const sessionCtx = await getSession(request, env);
