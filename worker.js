@@ -3943,7 +3943,7 @@ async function handleReportCardRoutes(request, env, url) {
     // ---- Class rank (among students with at least one approved result) ----
     const { results: classAverages } = await env.DB
       .prepare(
-        `SELECT student_id, AVG(ca1 + ca2 + exam) AS avg_score, SUM(ca1 + ca2 + exam) AS total_score
+        `SELECT student_id, AVG(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS avg_score, SUM(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS total_score
          FROM results
          WHERE class_id = ? AND term = ? AND session = ? AND status = 'approved'
          GROUP BY student_id
@@ -6552,7 +6552,7 @@ async function handleSmsRoutes(request, env, url) {
     // student's average score and rank/position, same logic as the report card.
     const { results: classAverages } = await env.DB
       .prepare(
-        `SELECT student_id, AVG(ca1 + ca2 + exam) AS avg_score, SUM(ca1 + ca2 + exam) AS total_score
+        `SELECT student_id, AVG(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS avg_score, SUM(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS total_score
          FROM results
          WHERE class_id = ? AND term = ? AND session = ? AND status = 'approved'
          GROUP BY student_id
