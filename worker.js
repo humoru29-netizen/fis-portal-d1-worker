@@ -3836,9 +3836,9 @@ async function handleFeesRoutes(request, env, url) {
  */
 function suggestPrincipalRemark(average) {
   if (average === null || average === undefined) return "No results available yet for this term.";
-  if (average >= 75) return "Excellent result. Keep up the outstanding performance.";
-  if (average >= 65) return "Very good performance. Strive for the top.";
-  if (average >= 55) return "Good result. There is still room for improvement.";
+  if (average >= 70) return "Excellent result. Keep up the outstanding performance.";
+  if (average >= 60) return "Very good performance. Strive for the top.";
+  if (average >= 50) return "Good result. There is still room for improvement.";
   if (average >= 45) return "Fair performance. More effort is required.";
   if (average >= 40) return "Below average. Needs to work much harder.";
   return "Poor performance. Serious improvement is required.";
@@ -5962,9 +5962,9 @@ async function handleAuditRoutes(request, env, url) {
 /**
  * FIS Itobe Portal — Worker API (Results: score entry & approval)
  *
- * Grading uses the school's existing WAEC-style scale:
- *   A1 75-100, B2 70-74, B3 65-69, C4 60-64, C5 55-59, C6 50-54,
- *   D7 45-49, E8 40-44, F9 0-39
+ * Grading scale (revised Dec 2026, pass mark stays 40):
+ *   A1 70-100, B2 65-69, B3 60-64, C4 55-59, C5 50-54, C6 45-49,
+ *   D7 40-44, F9 0-39  (E8 no longer used)
  *
  * Routes:
  *   POST /api/results                  (auth: teaching staff) enter/update one student's score
@@ -5981,14 +5981,13 @@ async function handleAuditRoutes(request, env, url) {
 
 function computeGrade(total) {
   if (total === null || total === undefined || isNaN(total)) return null;
-  if (total >= 75) return "A1";
-  if (total >= 70) return "B2";
-  if (total >= 65) return "B3";
-  if (total >= 60) return "C4";
-  if (total >= 55) return "C5";
-  if (total >= 50) return "C6";
-  if (total >= 45) return "D7";
-  if (total >= 40) return "E8";
+  if (total >= 70) return "A1";
+  if (total >= 65) return "B2";
+  if (total >= 60) return "B3";
+  if (total >= 55) return "C4";
+  if (total >= 50) return "C5";
+  if (total >= 45) return "C6";
+  if (total >= 40) return "D7";
   return "F9";
 }
 
