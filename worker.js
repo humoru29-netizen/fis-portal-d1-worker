@@ -1757,6 +1757,68 @@ async function handleRosterRoutes(request, env, url) {
     });
   }
 
+  // ---------------- PUBLIC: VERIFY A REPORT CARD (QR scan) ----------------
+  // The report card QR holds the student's permanent verify_code plus the term and session.
+  // Returns only summary details (name, class, term, session, average, position) from approved
+  // results. Never scores, PINs, fees or contact details.
+  if (pathname === "/api/public/verify-report" && request.method === "GET") {
+    const code = (url.searchParams.get("code") || "").trim().toUpperCase();
+    const term = (url.searchParams.get("term") || "").trim();
+    const session = (url.searchParams.get("session") || "").trim();
+    if (!/^[A-Z2-9]{8,32}$/.test(code) || !term || !session || term.length > 40 || session.length > 20) {
+      return json({ valid: false, error: "This QR code is not recognised." }, 404);
+    }
+    const stu = await env.DB
+      .prepare("SELECT id, name, level FROM students WHERE verify_code = ?")
+      .bind(code)
+      .first();
+    if (!stu) return json({ valid: false, error: "This QR code is not recognised." }, 404);
+
+    // The class the results were recorded in (stays correct after the student is promoted)
+    const own = await env.DB
+      .prepare("SELECT class_id FROM results WHERE student_id = ? AND term = ? AND session = ? AND status = 'approved' LIMIT 1")
+      .bind(stu.id, term, session)
+      .first();
+    if (!own) {
+      return json({ valid: false, notReleased: true, school: "Faith International School, Itobe" });
+    }
+    const cls = await env.DB.prepare("SELECT name FROM classes WHERE id = ?").bind(own.class_id).first();
+    const { results: rows } = await env.DB
+      .prepare(
+        `SELECT student_id, COUNT(*) AS n,
+                SUM(COALESCE(ca1, 0) + COALESCE(ca2, 0) + COALESCE(exam, 0)) AS total
+         FROM results
+         WHERE class_id = ? AND term = ? AND session = ? AND status = 'approved'
+         GROUP BY student_id
+         ORDER BY total DESC`
+      )
+      .bind(own.class_id, term, session)
+      .all();
+    const idx = rows.findIndex((r) => r.student_id === stu.id);
+    let average = null, position = null;
+    if (idx !== -1) {
+      average = rows[idx].n ? rows[idx].total / rows[idx].n : null;
+      position = rows.findIndex((r) => r.total === rows[idx].total) + 1;
+    }
+    const sizeRow = await env.DB
+      .prepare("SELECT COUNT(*) AS count FROM students WHERE class_id = ? AND status = 'active'")
+      .bind(own.class_id)
+      .first();
+    const outOf = Math.max(rows.length, (sizeRow && sizeRow.count) || 0);
+    return json({
+      valid: true,
+      school: "Faith International School, Itobe",
+      name: stu.name,
+      className: (cls && cls.name) || "",
+      level: stu.level,
+      term,
+      session,
+      average: average === null ? null : Math.round(average * 10) / 10,
+      position,
+      outOf
+    });
+  }
+
   // ---------------- PUBLIC: VERIFY A TEACHER ID CARD (QR scan) ----------------
   // Shows the teacher's name, Staff ID, section, phone number and the subjects (with classes)
   // they teach, read live from the records. Needs the teacher's random verify_code from the card.
@@ -3998,10 +4060,26 @@ async function handleReportCardRoutes(request, env, url) {
       .bind(studentId, term, session)
       .first();
 
+    // Permanent random code used in the report card QR (created on first use)
+    let reportVerifyCode = "";
+    try {
+      const vc = await env.DB.prepare("SELECT verify_code FROM students WHERE id = ?").bind(studentId).first();
+      reportVerifyCode = (vc && vc.verify_code) || "";
+      if (!reportVerifyCode && isTeachingStaff(sessionCtx)) {
+        await env.DB
+          .prepare("UPDATE students SET verify_code = ? WHERE id = ? AND verify_code IS NULL")
+          .bind(generateVerifyCode(), studentId)
+          .run();
+        const vc2 = await env.DB.prepare("SELECT verify_code FROM students WHERE id = ?").bind(studentId).first();
+        reportVerifyCode = (vc2 && vc2.verify_code) || "";
+      }
+    } catch (e) { /* verify_code column missing: report card still works, just without a QR */ }
+
     return json({
       student: {
         id: student.id,
         name: student.name,
+        verifyCode: reportVerifyCode,
         admissionNo: student.admission_no,
         className: student.class_name,
         level: student.level,
