@@ -2169,7 +2169,8 @@ async function handleRosterRoutes(request, env, url) {
   // but ONLY pupils with no results, attendance, fees, remarks, submissions or CBT
   // records, so real history can never be wiped by accident.
   const studentHasHistory = async (studentId) => {
-    const tables = ["results", "attendance", "fee_transactions", "report_remarks", "assignment_submissions", "cbt_submissions"];
+    await ensureReportRatingsTable(env);
+    const tables = ["results", "attendance", "fee_transactions", "report_remarks", "report_ratings", "assignment_submissions", "cbt_submissions"];
     for (const t of tables) {
       const r = await env.DB.prepare(`SELECT COUNT(*) AS count FROM ${t} WHERE student_id = ?`).bind(studentId).first();
       if (r && r.count > 0) return t;
@@ -3905,6 +3906,15 @@ function suggestPrincipalRemark(average) {
   if (average >= 40) return "Below average. Needs to work much harder.";
   return "Poor performance. Serious improvement is required.";
 }
+// Affective and psychomotor ratings shown on report cards (1 to 5).
+const REPORT_TRAITS = ["Punctuality","Neatness","Politeness","Self Control","Attentiveness","Games & Sport","Handwriting","Verbal Fluency","Attitude to Work","Peer Interaction"];
+
+async function ensureReportRatingsTable(env) {
+  await env.DB
+    .prepare("CREATE TABLE IF NOT EXISTS report_ratings (student_id TEXT NOT NULL, term TEXT NOT NULL, session TEXT NOT NULL, ratings TEXT NOT NULL, updated_at TEXT, PRIMARY KEY (student_id, term, session))")
+    .run();
+}
+
 async function handleReportCardRoutes(request, env, url) {
   const { pathname } = url;
 
@@ -4060,6 +4070,17 @@ async function handleReportCardRoutes(request, env, url) {
       .bind(studentId, term, session)
       .first();
 
+    // ---- Behaviour and skills ratings ----
+    let ratings = {};
+    try {
+      await ensureReportRatingsTable(env);
+      const row = await env.DB
+        .prepare("SELECT ratings FROM report_ratings WHERE student_id = ? AND term = ? AND session = ?")
+        .bind(studentId, term, session)
+        .first();
+      if (row) ratings = JSON.parse(row.ratings);
+    } catch (e) { /* report card still works with blank ratings */ }
+
     // Permanent random code used in the report card QR (created on first use)
     let reportVerifyCode = "";
     try {
@@ -4111,8 +4132,41 @@ async function handleReportCardRoutes(request, env, url) {
       },
       teacherRemark: remarksRow ? remarksRow.teacher_remark : null,
       principalRemark: remarksRow ? remarksRow.principal_remark : null,
-      suggestedPrincipalRemark: suggestPrincipalRemark(average)
+      suggestedPrincipalRemark: suggestPrincipalRemark(average),
+      ratings
     });
+  }
+
+  // ---------------- SAVE BEHAVIOUR/SKILL RATINGS ----------------
+  const ratingsMatch = pathname.match(/^\/api\/report-ratings\/([^/]+)$/);
+  if (ratingsMatch && request.method === "PUT") {
+    const sessionCtx = await getSession(request, env);
+    if (!isTeachingStaff(sessionCtx)) return json({ error: "Not authorised to set ratings." }, 403);
+    const studentId = ratingsMatch[1];
+    const { term, session, ratings } = await request.json();
+    if (!term || !session || !ratings) return json({ error: "term, session and ratings are required." }, 400);
+
+    const stu = await env.DB.prepare("SELECT level FROM students WHERE id = ?").bind(studentId).first();
+    if (!stu) return json({ error: "Student not found." }, 404);
+    const restriction = adminLevelRestriction(sessionCtx);
+    if (restriction && stu.level !== restriction) return json({ error: "Not authorised for this student." }, 403);
+
+    const clean = {};
+    for (const trait of REPORT_TRAITS) {
+      const n = Number(ratings[trait]);
+      if (Number.isInteger(n) && n >= 1 && n <= 5) clean[trait] = n;
+    }
+
+    await ensureReportRatingsTable(env);
+    await env.DB
+      .prepare(
+        `INSERT INTO report_ratings (student_id, term, session, ratings, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(student_id, term, session) DO UPDATE SET ratings = excluded.ratings, updated_at = excluded.updated_at`
+      )
+      .bind(studentId, term, session, JSON.stringify(clean))
+      .run();
+    return json({ message: "Ratings saved." });
   }
 
   // ---------------- SAVE TEACHER/PRINCIPAL REMARK ----------------
@@ -5819,6 +5873,11 @@ async function describeAudit(env, method, path, body) {
   if ((m = path.match(/^\/api\/report-remarks\/([^/]+)$/)) && method === "PUT") {
     const s = await auditStudent(env, m[1]);
     return R("Report Cards", `Saved report-card remark for "${s ? s.name : "(unknown)"}"`, "student", s && s.name, termSess(b.term, b.session));
+  }
+
+  if ((m = path.match(/^\/api\/report-ratings\/([^/]+)$/)) && method === "PUT") {
+    const s = await auditStudent(env, m[1]);
+    return R("Report Cards", `Saved behaviour ratings for "${s ? s.name : "(unknown)"}"`, "student", s && s.name, termSess(b.term, b.session));
   }
 
   // ---------------- Results ----------------
